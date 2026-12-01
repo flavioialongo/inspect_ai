@@ -34,7 +34,12 @@ from .prereqs import (
     validate_docker_compose,
 )
 from .service import ComposeService, services_healthcheck_time
-from .util import TRACE_DOCKER, ComposeProject, is_inspect_project
+from .util import (
+    TRACE_DOCKER,
+    ComposeProject,
+    config_project_prefix,
+    is_inspect_project,
+)
 
 logger = getLogger(__name__)
 
@@ -378,10 +383,35 @@ async def compose_ls() -> list[Project]:
     result = await subprocess(["docker", "compose", "ls", "--all", "--format", "json"])
     if result.success:
         projects: list[dict[str, Any]] = json.loads(result.stdout)
-        projects = list(filter(lambda p: is_inspect_project(p["Name"]), projects))
+        projects = list(filter(_is_inspect_compose_project, projects))
         return [Project(**project) for project in projects]
     else:
         raise RuntimeError(result.stderr)
+
+
+def _is_inspect_compose_project(project: dict[str, Any]) -> bool:
+    """Whether a `docker compose ls` entry is a project Inspect created.
+
+    Projects named with the default prefix match directly. A project named
+    with x-inspect_docker_sandbox.project_prefix matches when one of the
+    config files Docker recorded for it still declares that prefix.
+    """
+    name = project["Name"]
+    if is_inspect_project(name):
+        return True
+    for config_file in (project.get("ConfigFiles") or "").split(","):
+        # skip empty entries: None would make config_project_prefix read the
+        # compose file in the cwd, which says nothing about this project
+        if not (config_file := config_file.strip()):
+            continue
+        try:
+            prefix = config_project_prefix(config_file)
+        except (OSError, yaml.YAMLError, PrerequisiteError):
+            # an unreadable or invalid config can't vouch for the project
+            continue
+        if prefix is not None and is_inspect_project(name, prefix):
+            return True
+    return False
 
 
 async def compose_cleanup_images(

@@ -13,6 +13,7 @@ generated and removed for real (in an isolated auto-compose directory).
 """
 
 import functools
+import json
 import os
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -47,13 +48,19 @@ from inspect_ai.util import (
 )
 from inspect_ai.util._display import init_display_type
 from inspect_ai.util._sandbox.docker import cleanup as cleanup_module
+from inspect_ai.util._sandbox.docker import compose as compose_module
 from inspect_ai.util._sandbox.docker import config as config_module
 from inspect_ai.util._sandbox.docker import docker as docker_module
 from inspect_ai.util._sandbox.docker.cleanup import cleanup_state
 from inspect_ai.util._sandbox.docker.compose import Project, compose_services
 from inspect_ai.util._sandbox.docker.config import auto_compose_dir
 from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
-from inspect_ai.util._sandbox.docker.util import ComposeProject
+from inspect_ai.util._sandbox.docker.util import (
+    ComposeProject,
+    config_project_prefix,
+    is_inspect_project,
+    task_project_name,
+)
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentConfigType
 from inspect_ai.util._sandbox.lifecycle import (
     sandbox_lifecycle_scope,
@@ -217,17 +224,16 @@ def write_dockerfile(directory: Path) -> str:
     return dockerfile.as_posix()
 
 
-def write_compose_file(path: Path) -> str:
+def write_compose_file(path: Path, project_prefix: str | None = None) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        yaml.safe_dump(
-            {
-                "services": {
-                    "default": {"image": GENERIC_IMAGE, "command": "tail -f /dev/null"}
-                }
-            }
-        )
-    )
+    data: dict[str, Any] = {
+        "services": {
+            "default": {"image": GENERIC_IMAGE, "command": "tail -f /dev/null"}
+        }
+    }
+    if project_prefix is not None:
+        data["x-inspect_docker_sandbox"] = {"project_prefix": project_prefix}
+    path.write_text(yaml.safe_dump(data))
     return path.resolve().as_posix()
 
 
@@ -837,6 +843,231 @@ async def test_cli_cleanup_removes_orphaned_auto_compose_config(
     await DockerSandboxEnvironment.cli_cleanup(None)
 
     assert fake_docker.generated_files() == []
+
+
+# -- project prefix -------------------------------------------------------------
+
+
+async def _project_names(
+    fake: FakeDocker, config: SandboxEnvironmentConfigType | None
+) -> tuple[str, str]:
+    """Run one task and sample; return the (startup, sample) project names."""
+    built: list[str] = []
+    started: list[str] = []
+
+    async def on_build(project: ComposeProject) -> None:
+        built.append(project.name)
+
+    fake.on_build.append(on_build)
+    fake.on_up.append(lambda project: started.append(project.name))
+
+    await DockerSandboxEnvironment.task_init("startup", config)
+    environments = await DockerSandboxEnvironment.sample_init("sample", config, {})
+    await DockerSandboxEnvironment.sample_cleanup("sample", config, environments, False)
+    await DockerSandboxEnvironment.task_cleanup("shutdown", config, True)
+
+    ((startup_name,), (sample_name,)) = (built, started)
+    return startup_name, sample_name
+
+
+async def test_project_names_keep_inspect_prefix_without_setting(
+    fake_docker: FakeDocker, tmp_path: Path
+) -> None:
+    """A compose file without project_prefix names projects 'inspect-...' as before."""
+    config = write_compose_file(tmp_path / "task" / "compose.yaml")
+
+    for name in await _project_names(fake_docker, config):
+        assert name.startswith("inspect-")
+        assert is_inspect_project(name)
+
+    assert fake_docker.running == set()
+
+
+@pytest.mark.parametrize("kind", ["compose_file", "compose_config"])
+async def test_project_names_use_configured_prefix(
+    fake_docker: FakeDocker, tmp_path: Path, kind: str
+) -> None:
+    """x-inspect_docker_sandbox.project_prefix replaces 'inspect' in both project names."""
+    config: SandboxEnvironmentConfigType
+    if kind == "compose_file":
+        config = write_compose_file(
+            tmp_path / "task" / "compose.yaml", project_prefix="myteam"
+        )
+    else:
+        config = ComposeConfig.model_validate(
+            {
+                "x-inspect_docker_sandbox": {"project_prefix": "myteam"},
+                "services": {
+                    "default": {"image": GENERIC_IMAGE, "command": "tail -f /dev/null"}
+                },
+            }
+        )
+
+    for name in await _project_names(fake_docker, config):
+        assert name.startswith("myteam-sample-") or name.startswith("myteam-startup-")
+        assert is_inspect_project(name, "myteam")
+        assert not is_inspect_project(name)
+
+    assert fake_docker.running == set()
+
+
+@pytest.mark.parametrize("prefix", ["MyTeam", "-team", "${TEAM}", 42, ""])
+async def test_invalid_project_prefix_is_rejected(
+    fake_docker: FakeDocker, tmp_path: Path, prefix: Any
+) -> None:
+    config = tmp_path / "task" / "compose.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "x-inspect_docker_sandbox": {"project_prefix": prefix},
+                "services": {"default": {"image": GENERIC_IMAGE}},
+            }
+        )
+    )
+
+    with pytest.raises(PrerequisiteError, match="project_prefix"):
+        await DockerSandboxEnvironment.task_init("startup", config.as_posix())
+
+
+def test_project_prefix_is_read_from_compose_file_with_compose_tags(
+    tmp_path: Path,
+) -> None:
+    """Compose-only YAML tags (!reset, !override) don't hide the prefix setting.
+
+    `yaml.safe_load` rejects these tags; Inspect reads the raw file anyway to
+    find `x-inspect_docker_sandbox`, and Docker parses the tags itself.
+    """
+    config = tmp_path / "task" / "compose.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        "x-inspect_docker_sandbox:\n"
+        "  project_prefix: myteam\n"
+        "services:\n"
+        "  default:\n"
+        f"    image: {GENERIC_IMAGE}\n"
+        "    command: tail -f /dev/null\n"
+        "    ports: !reset []\n"
+        "    environment: !override\n"
+        "      MODE: test\n"
+    )
+
+    assert config_project_prefix(config.as_posix()) == "myteam"
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        # a tagged prefix is not a literal string
+        ("  project_prefix: !override myteam\n", "project_prefix"),
+        # a tagged section is not a mapping of settings
+        (None, "x-inspect_docker_sandbox"),
+    ],
+)
+async def test_tagged_project_prefix_setting_is_rejected(
+    fake_docker: FakeDocker, tmp_path: Path, settings: str | None, error: str
+) -> None:
+    """A Compose tag on the prefix setting fails loudly instead of being ignored."""
+    section = (
+        "x-inspect_docker_sandbox:\n" + settings
+        if settings is not None
+        else "x-inspect_docker_sandbox: !override\n  project_prefix: myteam\n"
+    )
+    config = tmp_path / "task" / "compose.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(section + f"services:\n  default:\n    image: {GENERIC_IMAGE}\n")
+
+    with pytest.raises(PrerequisiteError, match=error):
+        await DockerSandboxEnvironment.task_init("startup", config.as_posix())
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        # the section reached through an alias
+        "x-base: &base\n  project_prefix: myteam\nx-inspect_docker_sandbox: *base\n",
+        # a merge key inside the section
+        "x-base: &base\n  project_prefix: myteam\n"
+        "x-inspect_docker_sandbox:\n  <<: *base\n",
+        # tags on keys and non-Compose tags elsewhere are never interpreted
+        "x-other:\n  ? !weird key\n  : !!python/object/apply:os.system ['true']\n"
+        "x-inspect_docker_sandbox:\n  project_prefix: myteam\n",
+    ],
+)
+def test_project_prefix_is_read_through_yaml_references(
+    tmp_path: Path, document: str
+) -> None:
+    """Aliases and merges inside the section reach the prefix; other keys are ignored."""
+    config = tmp_path / "task" / "compose.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(document + f"services:\n  default:\n    image: {GENERIC_IMAGE}\n")
+
+    assert config_project_prefix(config.as_posix()) == "myteam"
+
+
+def test_project_prefix_from_top_level_merge_is_not_read(tmp_path: Path) -> None:
+    """A section brought in by a top-level `<<` merge isn't seen (documented)."""
+    config = tmp_path / "compose.yaml"
+    config.write_text(
+        "x-common: &common\n"
+        "  x-inspect_docker_sandbox:\n    project_prefix: myteam\n"
+        "<<: *common\n"
+        "services: {}\n"
+    )
+
+    assert config_project_prefix(config.as_posix()) is None
+
+
+async def test_cli_cleanup_finds_projects_by_configured_prefix(
+    fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`inspect sandbox cleanup docker` finds left-over projects with a custom prefix.
+
+    A project counts as Inspect's when its name has the default prefix, or
+    when a config file Docker recorded for it declares the prefix its name
+    carries. Look-alike names whose config doesn't vouch for them are left alone.
+    """
+    prefixed_config = write_compose_file(
+        tmp_path / "prefixed" / "compose.yaml", project_prefix="myteam"
+    )
+    plain_config = write_compose_file(tmp_path / "plain" / "compose.yaml")
+
+    prefixed = task_project_name("crashed", "myteam")
+    default = task_project_name("crashed")
+    unvouched = task_project_name("crashed", "myteam")  # config has no prefix
+    not_generated = "myteam-web"  # config has the prefix, name isn't ours
+    missing_config = task_project_name("crashed", "gone")
+
+    ls_output = [
+        {"Name": prefixed, "Status": "running(1)", "ConfigFiles": prefixed_config},
+        {"Name": default, "Status": "running(1)", "ConfigFiles": plain_config},
+        {"Name": unvouched, "Status": "running(1)", "ConfigFiles": plain_config},
+        {"Name": not_generated, "Status": "running(1)", "ConfigFiles": prefixed_config},
+        {
+            "Name": missing_config,
+            "Status": "exited(1)",
+            "ConfigFiles": (tmp_path / "gone" / "compose.yaml").as_posix(),
+        },
+    ]
+
+    async def fake_subprocess(args: list[str], **kwargs: Any) -> ExecResult[str]:
+        assert args[:3] == ["docker", "compose", "ls"]
+        return ExecResult(
+            success=True, returncode=0, stdout=json.dumps(ls_output), stderr=""
+        )
+
+    downed: list[str] = []
+
+    async def fake_compose_down(project: ComposeProject, quiet: bool = True) -> None:
+        downed.append(project.name)
+
+    # the real compose_ls runs; only the `docker compose ls` call is stubbed
+    monkeypatch.setattr(compose_module, "subprocess", fake_subprocess)
+    monkeypatch.setattr(cleanup_module, "compose_down", fake_compose_down)
+
+    await DockerSandboxEnvironment.cli_cleanup(None)
+
+    assert sorted(downed) == sorted([prefixed, default])
 
 
 # -- eval level -----------------------------------------------------------------
@@ -1502,3 +1733,17 @@ def env_task():
         assert {k: service["environment"].get(k) for k in expected} == expected
     assert log.samples is not None
     assert log.samples[0].output.completion == "task,task,launch,task"
+
+
+@pytest.mark.parametrize("config_files", ["", None, " , "])
+def test_project_without_config_files_is_not_vouched_for_by_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config_files: str | None
+) -> None:
+    """A project with no recorded config file isn't matched via the cwd's compose file."""
+    write_compose_file(tmp_path / "compose.yaml", project_prefix="myteam")
+    monkeypatch.chdir(tmp_path)
+    name = task_project_name("task", "myteam")
+
+    assert not compose_module._is_inspect_compose_project(
+        {"Name": name, "Status": "running(1)", "ConfigFiles": config_files}
+    )

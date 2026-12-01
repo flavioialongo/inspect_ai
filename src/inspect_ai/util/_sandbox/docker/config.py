@@ -1,10 +1,12 @@
 import os
 from logging import getLogger
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 from inspect_ai._util.appdirs import inspect_data_dir
+from inspect_ai._util.error import PrerequisiteError
 
 from ..compose import AUTO_COMPOSE_SUBDIR, AUTO_COMPOSE_YAML, COMPOSE_FILES, DOCKERFILE
 
@@ -193,3 +195,16 @@ def _update_build_context(yaml_content: str, base_dir: str) -> str:
                     if not Path(ctx).is_absolute():
                         service["build"] = {"context": str(Path(base_dir) / ctx)}
     return yaml.dump(data, default_flow_style=False, sort_keys=False)
+
+
+def sandbox_settings(raw: dict[str, Any]) -> dict[str, Any]:
+    """The top-level x-inspect_docker_sandbox section of a compose dict."""
+    settings = raw.get("x-inspect_docker_sandbox", {})
+    if not isinstance(settings, dict):
+        raise PrerequisiteError(
+            "Invalid 'x-inspect_docker_sandbox' section in the Compose configuration. "
+            "Put its options underneath the heading, for example:\n\n"
+            "x-inspect_docker_sandbox:\n"
+            "  unsafe_allow_writable_host_mounts: false"
+        )
+    return settings
